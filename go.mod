@@ -12,7 +12,7 @@ require (
 
 require (
 	github.com/ncruces/go-sqlite3 v0.28.0
-	golang.org/x/sys v0.50.0
+	golang.org/x/sys v0.51.0
 	golang.org/x/text v0.44.0
 )
 

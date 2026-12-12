@@ -290,9 +290,9 @@ func (conf *DnsConfig) getIpv4AddrFromUrl() string {
 			util.Log("异常信息: %s", err)
 			continue
 		}
-		defer resp.Body.Close()
 		lr := io.LimitReader(resp.Body, 1024000)
 		body, err := io.ReadAll(lr)
+		resp.Body.Close()
 		if err != nil {
 			util.Log("异常信息: %s", err)
 			continue
@@ -300,6 +300,8 @@ func (conf *DnsConfig) getIpv4AddrFromUrl() string {
 		result := Ipv4Reg.FindString(string(body))
 		if result == "" {
 			util.Log("获取IPv4结果失败! 接口: %s ,返回值: %s", url, string(body))
+			// 尝试下一个接口
+			continue
 		}
 		return result
 	}
@@ -442,10 +444,9 @@ func (conf *DnsConfig) getIpv6AddrFromUrl() string {
 			util.Log("异常信息: %s", err)
 			continue
 		}
-
-		defer resp.Body.Close()
 		lr := io.LimitReader(resp.Body, 1024000)
 		body, err := io.ReadAll(lr)
+		resp.Body.Close()
 		if err != nil {
 			util.Log("异常信息: %s", err)
 			continue
@@ -453,6 +454,8 @@ func (conf *DnsConfig) getIpv6AddrFromUrl() string {
 		result := findIPv6InText(string(body))
 		if result == "" {
 			util.Log("获取IPv6结果失败! 接口: %s ,返回值: %s", url, string(body))
+			// 尝试下一个接口
+			continue
 		}
 		return result
 	}
