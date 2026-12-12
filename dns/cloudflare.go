@@ -2,12 +2,15 @@ package dns
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jeessy2/ddns-go/v6/config"
 	"github.com/jeessy2/ddns-go/v6/util"
@@ -21,6 +24,7 @@ type Cloudflare struct {
 	Domains    config.Domains
 	TTL        int
 	httpClient *http.Client
+	ctx        context.Context
 }
 
 // CloudflareZonesResp cloudflare zones返回结果
@@ -59,10 +63,13 @@ type CloudflareStatus struct {
 
 // Init 初始化
 func (cf *Cloudflare) Init(dnsConf *config.DnsConfig, ipv4cache *util.IpCache, ipv6cache *util.IpCache) {
-	cf.Domains.Ipv4Cache = ipv4cache
-	cf.Domains.Ipv6Cache = ipv6cache
-	cf.DNS = dnsConf.DNS
+	cf.initClient(dnsConf)
+	cf.Domains = config.Domains{Ipv4Cache: ipv4cache, Ipv6Cache: ipv6cache}
 	cf.Domains.GetNewIp(dnsConf)
+}
+
+func (cf *Cloudflare) initClient(dnsConf *config.DnsConfig) {
+	cf.DNS = dnsConf.DNS
 	if dnsConf.TTL == "" {
 		// 默认1 auto ttl
 		cf.TTL = 1
@@ -74,82 +81,124 @@ func (cf *Cloudflare) Init(dnsConf *config.DnsConfig, ipv4cache *util.IpCache, i
 			cf.TTL = ttl
 		}
 	}
-	cf.httpClient = dnsConf.GetHTTPClient()
+	// Attach the batch context to the request itself so Client.Timeout still
+	// bounds each attempt, including while waiting for response headers.
+	cf.ctx = dnsConf.RequestContext
+	if cf.ctx == nil {
+		cf.ctx = context.Background()
+	}
+	cf.httpClient = util.CreateHTTPClientWithInterface(dnsConf.HttpInterface)
 }
 
 // AddUpdateDomainRecords 添加或更新IPv4/IPv6记录
 func (cf *Cloudflare) AddUpdateDomainRecords() config.Domains {
-	cf.addUpdateDomainRecords("A")
-	cf.addUpdateDomainRecords("AAAA")
+	cf.updateBatch([]config.Domains{cf.Domains})
 	return cf.Domains
 }
 
-func (cf *Cloudflare) addUpdateDomainRecords(recordType string) {
-	ipAddr, domains := cf.Domains.GetNewIpResult(recordType)
+// Each cluster job has its own addresses and cache. Only the Cloudflare
+// client and zone lookups are shared across a single configuration's jobs.
+func (cf *Cloudflare) updateCluster(configs []config.DnsConfig) ([]config.Domains, time.Time) {
+	batch := make([]config.Domains, len(configs))
+	for i := range configs {
+		batch[i] = config.Domains{Ipv4Cache: &util.IpCache{}, Ipv6Cache: &util.IpCache{}}
+		batch[i].GetNewIp(&configs[i])
+	}
+	return batch, cf.updateBatch(batch)
+}
 
-	if ipAddr == "" {
-		return
+type cloudflareTarget struct {
+	domain         *config.Domain
+	recordType, ip string
+}
+
+// One call owns one configuration, HTTP client and set of zone lookups.
+// Coalesce even in-flight zone requests so an outage costs at most three
+// attempts per zone, regardless of how many records depend on it.
+func (cf *Cloudflare) updateBatch(batch []config.Domains) time.Time {
+	zones := map[string][]cloudflareTarget{}
+	var names []string
+	for i := range batch {
+		for _, typ := range []string{"A", "AAAA"} {
+			ip, domains := batch[i].GetNewIpResult(typ)
+			if ip == "" {
+				continue
+			}
+			for _, domain := range domains {
+				name := strings.ToLower(domain.DomainName)
+				if _, ok := zones[name]; !ok {
+					names = append(names, name)
+				}
+				// Pending queries (including ones canceled before dispatch) must
+				// never be acknowledged as successful.
+				domain.UpdateStatus = config.UpdatedFailed
+				zones[name] = append(zones[name], cloudflareTarget{domain, typ, ip})
+			}
+		}
 	}
 
-	for _, domain := range domains {
-		// get zone
-		result, err := cf.getZones(domain)
-
-		if err != nil {
-			util.Log("查询域名信息发生异常! %s", err)
-			domain.UpdateStatus = config.UpdatedFailed
-			return
-		}
-
-		if len(result.Result) == 0 {
-			util.Log("在DNS服务商中未找到根域名: %s", domain.DomainName)
-			domain.UpdateStatus = config.UpdatedFailed
-			return
-		}
-
-		params := url.Values{}
-		params.Set("type", recordType)
-		// The name of DNS records in Cloudflare API expects Punycode.
-		//
-		// See: cloudflare/cloudflare-go#690
-		params.Set("name", domain.ToASCII())
-		params.Set("per_page", "50")
-		// Add a comment only if it exists
-		if c := domain.GetCustomParams().Get("comment"); c != "" {
-			params.Set("comment", c)
-		}
-
-		zoneID := result.Result[0].ID
-
-		var records CloudflareRecordsResp
-		// getDomains 最多更新前50条
-		err = cf.request(
-			"GET",
-			fmt.Sprintf(zonesAPI+"/%s/dns_records?%s", zoneID, params.Encode()),
-			nil,
-			&records,
-		)
-
-		if err != nil {
-			util.Log("查询域名信息发生异常! %s", err)
-			domain.UpdateStatus = config.UpdatedFailed
-			return
-		}
-
-		if !records.Success {
-			util.Log("查询域名信息发生异常! %s", strings.Join(records.Messages, ", "))
-			domain.UpdateStatus = config.UpdatedFailed
-			return
-		}
-
-		if len(records.Result) > 0 {
-			// 更新
-			cf.modify(records, zoneID, domain, ipAddr)
-		} else {
-			// 新增
-			cf.create(zoneID, domain, recordType, ipAddr)
-		}
+	var queries cloudflareQueries
+	for _, name := range names {
+		queries.add(func() error {
+			result, err := cf.getZones(zones[name][0].domain)
+			if err != nil {
+				return err
+			}
+			if !result.Success || len(result.Result) == 0 || result.Result[0].ID == "" {
+				return fmt.Errorf("在DNS服务商中未找到根域名: %s", name)
+			}
+			zoneID := result.Result[0].ID
+			for _, target := range zones[name] {
+				queries.add(func() error { return cf.updateRecord(zoneID, target) })
+			}
+			return nil
+		})
 	}
+	return queries.run(cf.ctx)
+}
+
+func (cf *Cloudflare) updateRecord(zoneID string, target cloudflareTarget) error {
+	domain, recordType, ipAddr := target.domain, target.recordType, target.ip
+	params := url.Values{}
+	params.Set("type", recordType)
+	// The name of DNS records in Cloudflare API expects Punycode.
+	//
+	// See: cloudflare/cloudflare-go#690
+	params.Set("name", domain.ToASCII())
+	params.Set("per_page", "50")
+	// Add a comment only if it exists
+	if c := domain.GetCustomParams().Get("comment"); c != "" {
+		params.Set("comment", c)
+	}
+
+	var records CloudflareRecordsResp
+	// getDomains 最多更新前50条
+	err := cf.request(
+		"GET",
+		fmt.Sprintf(zonesAPI+"/%s/dns_records?%s", zoneID, params.Encode()),
+		nil,
+		&records,
+	)
+
+	if err != nil {
+		return err
+	}
+
+	if !records.Success {
+		return errors.New(strings.Join(records.Messages, ", "))
+	}
+
+	// A write may have reached Cloudflare even when its response was lost.
+	// Only a fresh reconciliation may attempt another write.
+	domain.UpdateStatus = config.UpdatedNothing
+	if len(records.Result) > 0 {
+		// 更新
+		cf.modify(records, zoneID, domain, ipAddr)
+	} else {
+		// 新增
+		cf.create(zoneID, domain, recordType, ipAddr)
+	}
+	return nil
 }
 
 // 创建
@@ -265,7 +314,12 @@ func (cf *Cloudflare) request(method string, url string, data interface{}, resul
 	if data != nil {
 		jsonStr, _ = json.Marshal(data)
 	}
-	req, err := http.NewRequest(
+	ctx := cf.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	req, err := http.NewRequestWithContext(
+		ctx,
 		method,
 		url,
 		bytes.NewBuffer(jsonStr),
@@ -279,6 +333,9 @@ func (cf *Cloudflare) request(method string, url string, data interface{}, resul
 	client := cf.httpClient
 	resp, err := client.Do(req)
 	err = util.GetHTTPResponse(resp, err, result)
+	if err != nil && method == http.MethodGet && ctx.Err() == nil {
+		return classifyCloudflareGET(resp, err)
+	}
 
 	return
 }

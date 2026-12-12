@@ -34,6 +34,7 @@ type Job struct {
 	IPv4         string
 	IPv6         string
 	Batch        bool
+	IPv4Index    *int `json:",omitempty"`
 	IPv6Index    *int `json:",omitempty"`
 }
 type UpdateRequest struct {

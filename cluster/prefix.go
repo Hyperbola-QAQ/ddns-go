@@ -74,6 +74,9 @@ type State struct {
 	Reports         map[string]string
 	PendingPrefix   string
 	Pending         []Job
+	Retry           []Job     `json:",omitempty"` // unfinished ordinary records
+	Completed       []string  `json:",omitempty"` // successful targets of an incomplete run
+	RetryAfter      time.Time `json:",omitzero"`
 }
 
 // State is separate from user YAML so background updates cannot overwrite Web edits.
